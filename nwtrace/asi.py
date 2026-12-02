@@ -15,6 +15,7 @@ from whitebox import WhiteboxTools
 from .raster_utils import sample_raster_points
 from ._rasterio import get_rasterio
 import os
+import warnings
 
 # Defining globals here (will likely be an object later)
 
@@ -27,9 +28,10 @@ class ASI:
         outfall_locations: dict,
         inlet_locations: dict,
         watershed_type: str = "OUTFALL",
-        direction_map: dict = None,
+        d8_map: dict = None,
         nodata: int = -32768,
-        raster_type: type = np.int32
+        raster_type: type = np.int32,
+        inlet_radius: int = 0
 
     ) -> None:
         """
@@ -52,26 +54,28 @@ class ASI:
                 - OUTLET (catchments for seed cells/edges only), 
                 - INLET (Give each Inlet a catchment). 
             by default "OUTFALL"
-        direction_map : dict, optional
-            A dictionary that maps values to 'directions' that a cell can be pointing towards. 
-            If none, whiteboxtools directions will be used (defined in function)
-            Of the form:
+        d8_map : dict, optional
+            A dictionary that maps the values in the d8 flow direction raster to 'directions'. 
+            If none, whiteboxtools directions will be used (defined in function).
+            Must be ff the form:
                 {
-                    int:   (0,0),   # Sink
-                    int:   (-1,1),  # NE
-                    int:   (0,1),   # E
-                    int:   (1,1),   # SE
-                    int:   (1,0),   # S
-                    int:  (1,-1),   # SW
-                    int:  (0,-1),   # W
-                    int:  (-1,-1),  # NW
-                    int: (-1,0)     # N
-                } 
+                    "Sink":   0,   # Sink
+                    "NE":     1,  # NE
+                    "E":      2,   # E
+                    "SE":     4,    # SE
+                    "S":      8,     # S
+                    "SW":     16,    # SW
+                    "W" :     32,     # W
+                    "NW":     64,    # NW
+                    "N" :     128      # N
+                }
             , by default None
         nodata: int, optional
             The NoData integer set for the supplied d8_direction raster, by default -32768
         raster_type : type, optional
             The datatype to use for the watershed & accumulation rasters, by default np.int32
+        inlet_radius : int, optional
+            The number of cells out from each inlet to direct flow from. At 0, inlets are set to sinks. Maximum 2. By default, 0
 
         Raises
         ------
@@ -82,6 +86,7 @@ class ASI:
         rio = get_rasterio()
 
         # load d8 file using rasterio or assign
+        
         if isinstance(d8_flow_direction_raster, (str, Path)):
             with rio.open(d8_flow_direction_raster) as src:
                 self.d8_dir = src.read(1).astype(np.int32)
@@ -89,8 +94,14 @@ class ASI:
                 self.transform = src.transform
         elif isinstance(d8_flow_direction_raster, np.ndarray):
             self.d8_dir = d8_flow_direction_raster.astype(np.int32)
+            
+            # TODO: Implement handling for crs & transform in this case
+            
         elif isinstance(d8_flow_direction_raster, (rio.io.DatasetReader)):
-            self.d8_dir = d8_flow_direction_raster.read(1).astype(np.int32)
+            src = d8_flow_direction_raster
+            self.d8_dir = src.read(1).astype(np.int32)
+            self.crs = src.crs
+            self.transform = src.transform
         else:
             raise ValueError(
                 "'d8_flow_direction_raster' must be a valid file path or a numpy array or a rasterio DatasetReader."
@@ -100,6 +111,7 @@ class ASI:
             raise ValueError(
                 "'raster_type' must be a numeric data type."
             )
+    
         self.raster_type = raster_type
         
         # set the nodata value
@@ -112,19 +124,33 @@ class ASI:
 
         self.watershed_type = watershed_type
         
-        if direction_map == None:
+        # TODO: add checks to make sure the form submitted by d8_map is valid
+        if d8_map == None:
             # d8 direction to vector map for whitebox tools encoding
-            self.direction_map = {
-                0:   (0,0),   # Sink
-                1:   (-1,1),  # NE
-                2:   (0,1),   # E
-                4:   (1,1),    # SE
-                8:   (1,0),     # S
-                16:  (1,-1),    # SW
-                32:  (0,-1),     # W
-                64:  (-1,-1),    # NW
-                128: (-1,0)      # N
+            self.d8_map = {
+                "SINK":   0,   # Sink
+                "NE":     1,  # NE
+                "E":      2,   # E
+                "SE":     4,    # SE
+                "S":      8,     # S
+                "SW":     16,    # SW
+                "W" :     32,     # W
+                "NW":     64,    # NW
+                "N" :     128      # N
             }
+                        
+        # d8 direction to vector map for whitebox tools encoding
+        self.direction_map = {
+            self.d8_map["SINK"]: (0,0),   # Sink
+            self.d8_map["NE"]:   (-1,1),  # NE
+            self.d8_map["E"]:    (0,1),   # E
+            self.d8_map["SE"]:   (1,1),    # SE
+            self.d8_map["S"]:    (1,0),     # S
+            self.d8_map["SW"]:   (1,-1),    # SW
+            self.d8_map["W"]:    (0,-1),     # W
+            self.d8_map["NW"]:   (-1,-1),    # NW
+            self.d8_map["N"]:    (-1,0)      # N
+        }
 
         self.max_rows = np.shape(self.d8_dir)[0]
         self.max_cols = np.shape(self.d8_dir)[1]
@@ -141,6 +167,9 @@ class ASI:
             
         for r,c in inlet_locations.values():
             self.inlet_mask[r,c] = 1
+            
+        # sets inlets to sinks in the pointer raster and directs flow to them depending on R
+        self._install_inlets(R=inlet_radius)
     
     def _init_accumulation_rasters(self):
         """
@@ -155,6 +184,67 @@ class ASI:
         nrows, ncols = self.d8_dir.shape
         self.visited_cells = np.zeros((nrows,ncols), dtype=bool)
 
+    def _install_inlets(self, R: int):
+        """
+        At each inlet location on the d8 pointer, set d8_dir to sink and direct flow towards the inlet according to the convolution radius
+
+        Parameters
+        ----------
+        R : int
+            The number of cells away from each inlet to pull from. R==0 only sets inlets to sinks, R > 0 will direct flow on all sides into the inlet. R > 2 is not implemented, and would entail more complex calculations.
+
+        """
+        if R < 0:
+            raise ValueError("R must be >= 0")
+        elif R > 2:
+            raise NotImplementedError(f"Warning/Error: R=={R} > 2. Convolutions greater than 2 introduce complexity and performance issues. If you really need > 2 (ex. very high resolution data), the angle between cells and inlets will need to be calculated.")
+        
+        # set inlets to sinks
+        inlet_mask = self.inlet_mask > 0
+        self.d8_dir[inlet_mask] = self.d8_map["SINK"]
+        
+        if R == 0:
+            return
+        
+        rows, cols = self.d8_dir.shape
+        best = np.where(inlet_mask, 0.0, np.inf)
+        
+        # reverses self.direction_map
+        step_to_code = {step: code for code, step in self.direction_map.items()}
+        for r0,c0 in self.inlet_locations.values():
+            
+            for dr in range(-R, R + 1):
+                for dc in range(-R, R + 1):
+                    
+                    # skip the inlet cell
+                    if dr == 0 and dc == 0:
+                        continue
+                    
+                    r = r0 + dr
+                    c = c0 + dc
+                    
+                    # if out of bounds, skip
+                    if not (0 <= r < rows and 0 <= c < cols):
+                        continue
+                    
+                    # don't overwrite any cells that are inlets, outfalls, or nodata
+                    if inlet_mask[r,c] or self.outfall_mask[r,c] > 0 or self.d8_dir[r,c] == self.nodata:
+                        continue
+                    
+                    # get the distance between the inlet and the neighbour. The shortest distance will always be chosen
+                    # (this handles cases where inlets are close to eachother, picks the closest inlet)
+                    dist = np.hypot(dr, dc)
+                    if dist >= best[r,c]:
+                        continue
+                    
+                    # finds the direction towards the inlet from the row and column offset
+                    # ex. whem dr = -1 and dc = -2, the cell is neighbour (-1, -2). The statement then yields step = (1 - 0, 1 - 0) = (1, 1) = NE direction
+                    step = ((dr < 0) - (dr > 0), (dc < 0) - (dc > 0))
+                    
+                    self.d8_dir[r,c] = step_to_code[step]
+                    best[r, c] = dist
+        
+    
     # Returns cell coordinates for cells that drain into (x, y) of the D8 flow direction raster
     def _get_d8_neighbours(self, r: int, c: int) -> list:
         """

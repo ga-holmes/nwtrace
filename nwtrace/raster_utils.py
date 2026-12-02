@@ -130,7 +130,10 @@ class conversions():
 
 # raster display (for example rasters, will not look nice on very large files)
 
-def display_raster(ras, cmap="viridis", label_table=None):
+def display_raster(ras, cmap="viridis", label_table=None, save=False, save_path=None):
+
+    if save and save_path is None:
+        save_path = "output.png"
     
     rio = get_rasterio()
 
@@ -158,12 +161,18 @@ def display_raster(ras, cmap="viridis", label_table=None):
     plt.gca().get_yaxis().set_ticklabels([])
 
     plt.grid(color="k", linewidth=0.5)
-    plt.colorbar()
+    # plt.colorbar()
+
+    if save:
+        plt.savefig(save_path, dpi=300, bbox_inches = "tight", pad_inches = 0.1)
 
     plt.show()
 
 # uses arrows to show cell direction given a D8 raster
-def display_raster_direction(dir_ras, base_ras=None, cmap="viridis", d8_vector_conversion=conversions.whitebox_to_vector):
+def display_raster_direction(dir_ras, base_ras=None, cmap="viridis", d8_vector_conversion=conversions.whitebox_to_vector, save=False, save_path=None):
+
+    if save and save_path is None:
+        save_path = "output.png"
 
     rio = get_rasterio()
     
@@ -178,7 +187,7 @@ def display_raster_direction(dir_ras, base_ras=None, cmap="viridis", d8_vector_c
     if not isinstance(base_ras, (np.ndarray)):
         plt.imshow(dir_ras, cmap=cmap)
     else:
-        plt.imshow(base_ras)
+        plt.imshow(base_ras, cmap=cmap)
 
     U = np.zeros_like(dir_ras)
     V = np.zeros_like(dir_ras)
@@ -208,6 +217,9 @@ def display_raster_direction(dir_ras, base_ras=None, cmap="viridis", d8_vector_c
 
     plt.gca().get_xaxis().set_ticklabels([])
     plt.gca().get_yaxis().set_ticklabels([])
+
+    if save:
+        plt.savefig(save_path, dpi=300, bbox_inches = "tight", pad_inches = 0.1)
 
     plt.show()
     

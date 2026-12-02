@@ -336,9 +336,14 @@ def repair_connections(
             f'{connection_field}_right': connection_field
         })
         
+    # filtered_geometries = nearby_geometry
+    nearby_geometry = nearby_geometry[[primary_id_field, reference_id_field, connection_field, 'dist']]
+    
     # filter out items where the geometries are already connected
     filtered_geometries = filter_existing_pairs(nearby_geometry, reference_id_field, connection_field)
 
+    nearby_geometry = filtered_geometries
+    
     # filter out additional connections
     for field_name in reference_connection_fields:
         
@@ -354,29 +359,39 @@ def repair_connections(
     # For each geometry, get only the connection with the minimum distance value
     filtered_geometries = filter_minimum_value(filtered_geometries, 'dist', [primary_id_field])
 
-    best_candidates = filtered_geometries[[primary_id_field, reference_id_field]]
+    # Get the closest valid connection for each primary feature
+    best_candidates = filtered_geometries[
+        [primary_id_field, reference_id_field]
+    ].drop_duplicates(subset=primary_id_field)
 
-    # account for cases where there is no nearby connection (disconnect)
-    # set the index to the id field then make sure it's in the same order as the primary dataset
-    best_candidates = best_candidates.set_index(primary_id_field).reindex(primary_dataset[primary_id_field])
-    
-    # rename columns to prepare for updating
+    # Index by primary ID to associate each candidate with its feature
+    best_candidates = best_candidates.set_index(primary_id_field)
+
+    # Include every primary feature.
+    # Features without a valid candidate will receive NaN.
+    primary_ids = primary_dataset[primary_id_field]
+
+    best_candidates = best_candidates.reindex(primary_ids)
+
+    # Rename the reference ID column to the connection field
     best_candidates = best_candidates.rename(
-        columns={
-            reference_id_field: connection_field,
-        }
+        columns={reference_id_field: connection_field}
     )
 
-    # update the primary dataset with the new values
-    primary_fixed = primary_dataset.set_index(primary_id_field, drop=False)
-    
-    primary_fixed[connection_field] = best_candidates[connection_field].to_numpy()
-    # primary_fixed.update(best_candidates)
+    # Preserve all original features and attributes
+    primary_fixed = primary_dataset.copy()
+
+    # Map repaired connections back to the original features by ID.
+    # This handles differing row orders and missing candidates.
+    repaired_connections = best_candidates[connection_field]
+    repaired_connections.index = primary_ids.index
+
+    primary_fixed[connection_field] = repaired_connections
 
     if reset_index:
         primary_fixed = primary_fixed.reset_index(drop=True)
 
-    return primary_fixed
+    return nearby_geometry, primary_fixed
 
 # high level wrappers
 
@@ -458,16 +473,16 @@ def repair_segment_connections(
     repaired_segments = segments.set_index(segment_id_field, drop=False)
 
     # update the input dataset
-    repaired_segments.update(repair_segments_a)
-    repaired_segments.update(repair_segments_b)
+    # repaired_segments.update(repair_segments_a)
+    # repaired_segments.update(repair_segments_b)
     
-    # repaired_segments[upstream_field] = repair_segments_a.set_index(
-    #     segment_id_field
-    # )[upstream_field]
+    repaired_segments[upstream_field] = repair_segments_a.set_index(
+        segment_id_field
+    )[upstream_field]
 
-    # repaired_segments[downstream_field] = repair_segments_b.set_index(
-    #     segment_id_field
-    # )[downstream_field]
+    repaired_segments[downstream_field] = repair_segments_b.set_index(
+        segment_id_field
+    )[downstream_field]
 
 
     return repaired_segments.reset_index(drop=True)
