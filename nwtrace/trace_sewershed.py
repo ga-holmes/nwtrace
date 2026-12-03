@@ -400,9 +400,6 @@ class NWTrace:
         cleaned_nodes = {}
         for n, segs in new_nodes.items():
 
-            if n == 'CN16487':
-                pass
-
             s = segs.get(segment_field)
 
             if s is not None:

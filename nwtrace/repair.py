@@ -9,7 +9,7 @@ def fix_duplicate_ids(
     id_field: str
 ):
     """
-    Added training numbers to IDs that are duplicated in the dataset by order.
+    Adds trailing numbers to IDs that are duplicated in the dataset by order.
     NOTE: This will break connections in the upstream/downstream columns, and additional repair/verification must be run after using this function.
 
     Parameters
@@ -82,9 +82,9 @@ def find_nearby_geometry(
     """
     
     # Load datasets if paths were provided
-    if not isinstance(dataset_a, gpd.GeoDataFrame):
+    if isinstance(dataset_a, (str, Path)):
         dataset_a = gpd.read_file(dataset_a)
-    if not isinstance(dataset_b, gpd.GeoDataFrame):
+    if isinstance(dataset_b, (str, Path)):
         dataset_b = gpd.read_file(dataset_b)
 
     # match crs NOTE: maybe make optional
@@ -138,7 +138,10 @@ def split_segments(
     gpd.GeoDataFrame
         The dataset of endpoints for each segment
     """
-    
+    # load dataframes if paths are given
+    if isinstance(segments, (str, Path)):
+        segments = gpd.read_file(segments)
+            
     # Create a new dataset of endpoints for each segment
     records = []
     for _,line in segments.iterrows():
@@ -267,6 +270,13 @@ def find_nearby_nodes(
         A dataset of nodes that are within distance to each segment endpoint.
     """
     
+    # load dataframes if paths are given
+    if isinstance(segments, (str, Path)):
+        segments = gpd.read_file(segments)
+            
+    if isinstance(nodes, (str, Path)):
+        nodes = gpd.read_file(nodes)
+    
     # get endpoints for each segment
     endpoints_gdf = split_segments(segments, keep_segment_geometry=False, set_from_field=set_from_field, set_to_field=set_to_field, set_role_field=set_role_field)
 
@@ -287,7 +297,8 @@ def repair_connections(
     connection_field: str,
     reference_connection_fields: list | None = None,
     distance_threshold: int = 1,
-    reset_index: bool = True
+    reset_index: bool = False,
+    keep_unmatched: bool = False
 ) -> gpd.GeoDataFrame:
     """
     Compares connections listed in the 'connection_field' of the 'primary_dataset' to the 'reference_dataset' 
@@ -310,7 +321,9 @@ def repair_connections(
     distance_threshold : int, optional
         The maximum distance to search for a geometric connection, by default 1
     reset_index : bool, optional
-        Reset the index back to a column on return, by default True
+        Reset the index back to a column on return, by default False
+    keep_unmatched : bool, optional
+        Whether to keep connections where no geometry was found nearby.
 
     Returns
     -------
@@ -318,7 +331,14 @@ def repair_connections(
         A copy of the primary dataset with updated connections in the 'connection_field' 
     """
     
-    if reference_connection_fields == None:
+    # load dataframes if paths are given
+    if isinstance(primary_dataset, (str, Path)):
+        primary_dataset = gpd.read_file(primary_dataset)
+        
+    if isinstance(reference_dataset, (str, Path)):
+        reference_dataset = gpd.read_file(reference_dataset)
+    
+    if reference_connection_fields is None:
         reference_connection_fields = []
     
     # Get the endpoints of each segment with a spatial error, add to a dataset of endpoints
@@ -336,13 +356,11 @@ def repair_connections(
             f'{connection_field}_right': connection_field
         })
         
-    # filtered_geometries = nearby_geometry
-    nearby_geometry = nearby_geometry[[primary_id_field, reference_id_field, connection_field, 'dist']]
+    filtered_geometries = nearby_geometry
+    # nearby_geometry = nearby_geometry[[primary_id_field, reference_id_field, connection_field, 'dist']]
     
-    # filter out items where the geometries are already connected
-    filtered_geometries = filter_existing_pairs(nearby_geometry, reference_id_field, connection_field)
-
-    nearby_geometry = filtered_geometries
+    # filter out items where the geometries are already connected (DONT DO THIS)
+    # filtered_geometries = filter_existing_pairs(nearby_geometry, reference_id_field, connection_field)
     
     # filter out additional connections
     for field_name in reference_connection_fields:
@@ -356,42 +374,35 @@ def repair_connections(
     # filter items where the connecting item is the same as itself
     filtered_geometries = filter_existing_pairs(filtered_geometries, primary_id_field, reference_id_field)
 
-    # For each geometry, get only the connection with the minimum distance value
-    filtered_geometries = filter_minimum_value(filtered_geometries, 'dist', [primary_id_field])
-
-    # Get the closest valid connection for each primary feature
-    best_candidates = filtered_geometries[
-        [primary_id_field, reference_id_field]
-    ].drop_duplicates(subset=primary_id_field)
-
-    # Index by primary ID to associate each candidate with its feature
-    best_candidates = best_candidates.set_index(primary_id_field)
-
-    # Include every primary feature.
-    # Features without a valid candidate will receive NaN.
-    primary_ids = primary_dataset[primary_id_field]
-
-    best_candidates = best_candidates.reindex(primary_ids)
-
-    # Rename the reference ID column to the connection field
-    best_candidates = best_candidates.rename(
-        columns={reference_id_field: connection_field}
+    # For each geometry, get only the connection with the minimum distance value. In case of ties, the existing value wins
+    ranked = filtered_geometries.assign(
+        _dist=filtered_geometries['dist'].round(6),
+        _not_existing=filtered_geometries[reference_id_field] != filtered_geometries[connection_field],
     )
+    nearest = (
+        ranked
+        .sort_values([primary_id_field, '_dist', '_not_existing', reference_id_field])
+        .drop_duplicates(subset=primary_id_field, keep='first')
+        .set_index(primary_id_field)[reference_id_field]
+    )
+
+    # nearest = filter_minimum_value(filtered_geometries, 'dist', [primary_id_field])
+    # nearest = nearest.set_index(primary_id_field)[reference_id_field]
 
     # Preserve all original features and attributes
     primary_fixed = primary_dataset.copy()
-
-    # Map repaired connections back to the original features by ID.
-    # This handles differing row orders and missing candidates.
-    repaired_connections = best_candidates[connection_field]
-    repaired_connections.index = primary_ids.index
-
-    primary_fixed[connection_field] = repaired_connections
+    mapped = primary_fixed[primary_id_field].map(nearest)
+    
+    # Fill NA values with the original connection for connections where no neighbour was found
+    if keep_unmatched:
+        mapped = mapped.fillna(primary_dataset[connection_field])
+    
+    primary_fixed[connection_field] = mapped
 
     if reset_index:
         primary_fixed = primary_fixed.reset_index(drop=True)
 
-    return nearby_geometry, primary_fixed
+    return primary_fixed
 
 # high level wrappers
 
@@ -432,6 +443,13 @@ def repair_segment_connections(
         The repaired segment dataset with updated geometry-based node connections
     """
 
+    # load dataframes if paths are given
+    if isinstance(segments, (str, Path)):
+        segments = gpd.read_file(segments)
+            
+    if isinstance(nodes, (str, Path)):
+        nodes = gpd.read_file(nodes)
+    
     if segment_id_field == node_id_field:
         # NOTE: If we don't want to exit out, might be possible to temporarily rename the fields here, and just let the user know in verbose mode
         raise ValueError("The segment ID field has the same name as the node ID field. When the two datasets are joined, the columns will be renamed to '{`node_id_field`}_left' and '{`segment_id_field`}_right respectively'.")
@@ -451,7 +469,8 @@ def repair_segment_connections(
         reference_id_field=node_id_field,
         connection_field=upstream_field,
         distance_threshold=distance_threshold,
-        reset_index=False
+        reset_index=False,
+        keep_unmatched=False
     )
 
     repair_segments_a = repair_segments_a[[segment_id_field, upstream_field]]
@@ -464,26 +483,17 @@ def repair_segment_connections(
         reference_id_field=node_id_field,
         connection_field=downstream_field,
         distance_threshold=distance_threshold,
-        reset_index=False
+        reset_index=False,
+        keep_unmatched=False
     )
 
     repair_segments_b = repair_segments_b[[segment_id_field, downstream_field]]
-
+    
     # update the original dataset with both repaired dataframes
     repaired_segments = segments.set_index(segment_id_field, drop=False)
-
-    # update the input dataset
-    # repaired_segments.update(repair_segments_a)
-    # repaired_segments.update(repair_segments_b)
     
-    repaired_segments[upstream_field] = repair_segments_a.set_index(
-        segment_id_field
-    )[upstream_field]
-
-    repaired_segments[downstream_field] = repair_segments_b.set_index(
-        segment_id_field
-    )[downstream_field]
-
+    repaired_segments[upstream_field] = repair_segments_a.set_index(segment_id_field)[upstream_field]
+    repaired_segments[downstream_field] = repair_segments_b.set_index(segment_id_field)[downstream_field]
 
     return repaired_segments.reset_index(drop=True)
 
